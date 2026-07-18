@@ -3,27 +3,65 @@
 # claude-box — run claude-code in a docker sandbox.
 #   current dir (pwd) is mounted read-only; only the given subdir is writable.
 #
-# usage: claude-box [options] <writable-subdir> [claude args...]
-#
-# options:
-#   -r, --read <dir>   mount an extra host dir read-only (repeatable)
-#   -d, --docker       run an isolated Docker-in-Docker daemon for integration
-#                      tests (Testcontainers). spins up a privileged sidecar on
-#                      a per-run private network; the host daemon is untouched.
-#   -h, --help         show this help
-#
-# examples:
-#   claude-box ./test/coding          # writable subdir
-#   claude-box .                      # whole pwd writable
-#   claude-box -r ../shared-libs .    # also read a sibling repo (read-only)
-#   claude-box -d ./service           # enable Testcontainers / integration tests
-#
 set -euo pipefail
 
-usage() { sed -n '6,19p' "$0" | sed 's/^# \{0,1\}//'; }
+LABEL=claude-box
+
+usage() {
+  cat >&2 <<'EOF'
+usage: claude-box [options] <writable-subdir> [claude args...]
+       claude-box --reap            # remove ALL claude-box containers/networks
+
+options:
+  -r, --read <dir>   mount an extra host dir read-only (repeatable)
+  -d, --docker       run an isolated Docker-in-Docker daemon for integration
+                     tests (Testcontainers). spins up a privileged sidecar on
+                     a per-run private network; the host daemon is untouched.
+      --fresh-home   give the sandbox its OWN ~/.claude + ~/.claude.json (under
+                     $CLAUDE_BOX_HOME, default ~/.claude-box) instead of the
+                     host's — isolates credentials/history. log in once there.
+      --reap         force-remove every claude-box container and network
+                     (running ones included). run only when no session is live.
+  -h, --help         show this help
+
+examples:
+  claude-box ./test/coding          # writable subdir
+  claude-box .                      # whole pwd writable
+  claude-box -r ../shared-libs .    # also read a sibling repo (read-only)
+  claude-box -d ./service           # enable Testcontainers / integration tests
+  claude-box --fresh-home .         # isolate credentials/history from the host
+EOF
+}
+
+# reap only *stopped* leftovers — never a container that is still running, so a
+# live concurrent session is safe to leave running.
+reap_stopped() {
+  local ids
+  ids="$(docker ps -aq --filter "label=$LABEL" --filter status=exited --filter status=created 2>/dev/null || true)"
+  if [ -n "$ids" ]; then
+    echo "claude-box: reaping $(echo "$ids" | wc -w | tr -d ' ') stopped leftover(s)..." >&2
+    docker rm -f $ids >/dev/null 2>&1 || true
+  fi
+  docker network ls --filter "label=$LABEL" -q 2>/dev/null | while read -r n; do
+    [ -n "$n" ] && docker network rm "$n" >/dev/null 2>&1 || true
+  done || true
+}
+
+# destructive: also kills running containers. manual recovery only.
+reap_all() {
+  local ids
+  ids="$(docker ps -aq --filter "label=$LABEL" 2>/dev/null || true)"
+  [ -n "$ids" ] && docker rm -f $ids >/dev/null 2>&1 || true
+  docker network ls --filter "label=$LABEL" -q 2>/dev/null | while read -r n; do
+    [ -n "$n" ] && docker network rm "$n" >/dev/null 2>&1 || true
+  done || true
+  echo "claude-box: reaped all claude-box containers and networks." >&2
+}
 
 read_dirs=()
 use_docker=false
+do_reap=false
+fresh_home=false
 writedir=""
 claude_args=()
 
@@ -36,6 +74,8 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || { echo "claude-box: $1 needs a directory" >&2; exit 2; }
       read_dirs+=("$2"); shift 2 ;;
     -d|--docker) use_docker=true; shift ;;
+    --fresh-home) fresh_home=true; shift ;;
+    --reap)      do_reap=true; shift ;;
     -h|--help)   usage; exit 0 ;;
     --)          shift; claude_args+=("$@"); break ;;
     -*)
@@ -48,6 +88,8 @@ while [ $# -gt 0 ]; do
       shift ;;
   esac
 done
+
+if $do_reap; then reap_all; exit 0; fi
 
 if [ -z "$writedir" ]; then usage; exit 2; fi
 set -- ${claude_args[@]+"${claude_args[@]}"}
@@ -97,24 +139,59 @@ else
   echo "    export GH_TOKEN=<token>             # before running claude-box" >&2
 fi
 
-ts="$(date +%s)"
+# ---- pick the claude home to mount ----
+# default: share the host's real ~/.claude (+ ~/.claude.json) — zero friction,
+# but the sandboxed agent then sees host credentials and every project's history.
+# --fresh-home swaps in a dedicated, persistent home so a --dangerously-skip-
+# permissions agent running untrusted code can't reach either. seed the paths so
+# docker binds a file/dir (not an auto-created empty dir) and log in once there.
+claude_home_src="$HOME/.claude"
+claude_json_src="$HOME/.claude.json"
+if $fresh_home; then
+  box_home="${CLAUDE_BOX_HOME:-$HOME/.claude-box}"
+  mkdir -p "$box_home/.claude"
+  [ -e "$box_home/.claude.json" ] || echo '{}' > "$box_home/.claude.json"
+  chmod 700 "$box_home" "$box_home/.claude"
+  chmod 600 "$box_home/.claude.json"
+  claude_home_src="$box_home/.claude"
+  claude_json_src="$box_home/.claude.json"
+  echo "claude-box: isolated home at $box_home — host credentials/history NOT shared." >&2
+  echo "  first run needs a one-time 'claude' login inside the sandbox." >&2
+fi
+
+# PID makes the id collision-free even for runs launched in the same second.
+run_id="$$-$(date +%s)"
+sandbox="claude-sandbox-$(basename "$base")-$run_id"
+net=""
+dind=""
+
+# single cleanup path for every exit. order matters: network endpoints
+# (sandbox + dind containers) must go BEFORE the network, else `network rm`
+# fails on active endpoints.
+cleanup() {
+  [ -n "$sandbox" ] && docker rm -f "$sandbox" >/dev/null 2>&1 || true
+  [ -n "$dind" ]    && docker rm -f "$dind"    >/dev/null 2>&1 || true
+  [ -n "$net" ]     && docker network rm "$net" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+trap 'exit 129' HUP    # terminal / ssh close — the leak the old trap missed
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# drop stopped leftovers from crashed past runs before we add more.
+reap_stopped
 
 # ---- optional isolated Docker-in-Docker daemon for integration tests ----
-net="" ; dind=""
-cleanup() {
-  [ -n "$dind" ] && docker rm -f "$dind" >/dev/null 2>&1 || true
-  [ -n "$net" ]  && docker network rm "$net" >/dev/null 2>&1 || true
-}
 docker_envs=()
 if $use_docker; then
   echo "claude-box: starting isolated Docker-in-Docker daemon for Testcontainers..." >&2
-  net="claude-sandbox-net-$ts"
-  dind="claude-dind-$ts"
-  trap cleanup EXIT INT TERM
-  docker network create "$net" >/dev/null
+  net="claude-sandbox-net-$run_id"
+  dind="claude-dind-$run_id"
+  docker network create --label "$LABEL=1" "$net" >/dev/null
   # insecure tcp:2375 is acceptable here: the daemon lives on a private, per-run
   # network reachable only by this run's sandbox container.
   docker run -d --rm --privileged \
+    --label "$LABEL=1" \
     --name "$dind" --network "$net" --network-alias docker \
     -e DOCKER_TLS_CERTDIR= \
     docker:dind --host=tcp://0.0.0.0:2375 >/dev/null
@@ -131,14 +208,16 @@ if $use_docker; then
     -e TESTCONTAINERS_RYUK_DISABLED=true)
 fi
 
-# not exec'd: we run in the foreground so the cleanup trap fires on exit.
-docker run -it --rm \
+# foreground (not exec'd) so the cleanup trap fires on exit; --init gives a real
+# PID 1 to forward signals and reap zombies inside the sandbox.
+docker run -it --rm --init \
+  --label "$LABEL=1" \
   "${mounts[@]}" \
   ${envs[@]+"${envs[@]}"} \
   ${docker_envs[@]+"${docker_envs[@]}"} \
-  -v "$HOME/.claude":/home/su8y/.claude \
-  -v "$HOME/.claude.json":/home/su8y/.claude.json \
+  -v "$claude_home_src":/home/su8y/.claude \
+  -v "$claude_json_src":/home/su8y/.claude.json \
   -w /home/su8y/work \
-  --name "claude-sandbox-$(basename "$base")-$ts" \
+  --name "$sandbox" \
   claude-sandbox:latest \
   --dangerously-skip-permissions "$@"
