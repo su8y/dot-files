@@ -73,3 +73,8 @@ nmap    <C-l>       <Action>(Resume)
 nmap    <C-k>       <Action>(StepOut)
 nmap    <C-j>       <Action>(StepOver)
 nmap    <C-h>       <Action>(StepInto)
+
+nmap    <C-S-l>       <Action>(Diff.NextChange)
+nmap    <C-S-h>       <Action>(Diff.PrevChange)
+nmap    <C-S-j>       <Action>(NextDiff)
+nmap    <C-S-k>       <Action>(PreviousDiff)
